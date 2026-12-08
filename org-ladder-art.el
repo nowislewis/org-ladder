@@ -37,15 +37,16 @@
 (defconst org-ladder-art-vine-window '(2 . 5)
   "Floors drawn (BELOW . ABOVE) the current floor in the vine ladder.")
 
-(defun org-ladder-art--vine (floor total-relics)
-  "Return vine ladder rows around FLOOR, highest floor first.
+(defun org-ladder-art--vine (floor total-relics &optional lowest)
+  "Return vine rows around FLOOR, highest first, extending down to LOWEST.
 Every 5th floor is a special floor that unveils 1 fog tile; every 180th
 floor completes a relic."
   (let* ((span org-ladder-art-steps-per-floor)
          (tiles org-ladder-art-floors-per-relic)
          (per (* span tiles))
          rows)
-    (cl-loop for f from (max 1 (- floor (car org-ladder-art-vine-window)))
+    (cl-loop for f from (max 1 (min (or lowest floor)
+                                    (- floor (car org-ladder-art-vine-window))))
              to (+ floor (cdr org-ladder-art-vine-window))
              for specialp = (zerop (mod f span))
              for relic = (1+ (/ (1- f) per))
@@ -82,6 +83,44 @@ floor completes a relic."
      (if (fboundp 'org-ladder-sm--card-bonus-score)
          (org-ladder-sm--card-bonus-score)
        0)))
+
+(defun org-ladder-art--floor-times (days)
+  "Map cleared floors in the last DAYS calendar days to display times.
+If any points lack a minute on a day, only label that day's crossings
+with the date: ordering those points would invent a crossing time."
+  (pcase-let* ((`(,year ,month ,date) (org-ladder-time-today))
+               (today (calendar-absolute-from-gregorian (list month date year)))
+               (first-day (- today (1- days)))
+               (by-day (seq-group-by (lambda (row) (seq-take (car row) 3))
+                                    (org-ladder-score-events)))
+               (score (if (fboundp 'org-ladder-sm--card-bonus-score)
+                          (org-ladder-sm--card-bonus-score)
+                        0))
+               (times (make-hash-table :test 'eql)))
+    (cl-labels ((credit (points label)
+                  (let ((before (floor score org-ladder-art-points-per-step)))
+                    (cl-incf score points)
+                    (when label
+                      (cl-loop for f from (1+ before)
+                               to (floor score org-ladder-art-points-per-step)
+                               do (puthash f label times))))))
+      (dolist (bucket (sort by-day (lambda (a b) (value< (car a) (car b)))))
+        (pcase-let* ((`((,y ,m ,d) . ,rows) bucket)
+                     (day (calendar-absolute-from-gregorian (list m d y)))
+                     (date (format "%02d-%02d" m d)))
+          (cond
+           ((< day first-day) (credit (apply #'+ (mapcar #'cdr rows)) nil))
+           ((<= day today)
+            (if (seq-some (lambda (row) (and (null (nth 3 (car row)))
+                                             (not (zerop (cdr row)))))
+                          rows)
+                (credit (apply #'+ (mapcar #'cdr rows)) date)
+              (dolist (row (sort rows (lambda (a b) (value< (car a) (car b)))))
+                (pcase-let ((`((,_ ,_ ,_ ,hour ,minute) . ,points) row))
+                  (unless (zerop points)
+                    (credit points (concat (unless (= days 1) (concat date " "))
+                                           (format "%02d:%02d" hour minute))))))))))))
+    times))
 
 (defun org-ladder-art--unlock-dates (step)
   "Return vector of unlock date strings (\"YYYY-MM-DD\") per STEP-point threshold."
@@ -300,9 +339,8 @@ Return list of (KEY ALLOC ITEM UNLOCK-DATE INDEX)."
                           collect (if (< i filled) done todo))
                  " ")))
 
-(defun org-ladder-art--insert-vine (st)
-  "Insert the vine ladder of climb state ST, highest floor first.
-Symbols show floor type (`·' / `🏺' / `🏆'); color highlights only active deltas."
+(defun org-ladder-art--insert-vine (st times)
+  "Insert the vine ladder of ST, highest first, with completion TIMES."
   (let* ((floor  (plist-get st :floor))
          (step   (plist-get st :step-in-floor))
          (per    (plist-get st :steps-per-floor))
@@ -328,6 +366,7 @@ Symbols show floor type (`·' / `🏺' / `🏆'); color highlights only active d
                 (propertize "   ...\n" 'face 'shadow))))
     (dolist (row vine)
       (let* ((status (plist-get row :status))
+             (time (and (equal status "cleared") (gethash (plist-get row :floor) times)))
              (specialp (plist-get row :special))
              (relicp (plist-get row :relic-done))
              (icon (cond (relicp "🏆")
@@ -356,17 +395,25 @@ Symbols show floor type (`·' / `🏺' / `🏆'); color highlights only active d
                        (concat (propertize " · " 'face 'bold)
                                (propertize (format "还差 %d 层" left) 'face gface)))
                       (t ""))
+                (if time (propertize (concat "   " time) 'face 'shadow) "")
                 "\n")))))
 
-(defun org-ladder-art-insert-current (&optional today-score)
-  "Insert the fine-grained vine ladder and active artifact at point."
-  (let* ((st     (org-ladder-art-climb-state))
+(defun org-ladder-art-insert-current (&optional days)
+  "Insert the vine and active artifact, with history for DAYS (default 1)."
+  (let* ((days   (or days 1))
+         (st     (org-ladder-art-climb-state))
          (floor  (plist-get st :floor))
+         (times  (org-ladder-art--floor-times days))
+         (lowest (and (> (hash-table-count times) 0)
+                      (cl-loop for f being the hash-keys of times minimize f)))
          (allocs (org-ladder-art--allocations (plist-get st :score)))
          (entry  (org-ladder-art--active-entry allocs)))
     (insert (propertize (format "🧗 通天藤蔓 · 第 %d 层\n" floor)
                         'face '(:weight bold :height 1.2)))
-    (org-ladder-art--insert-vine st)
+    (when lowest
+      (setq st (plist-put st :vine (org-ladder-art--vine
+                                  floor (plist-get st :total-relics) lowest))))
+    (org-ladder-art--insert-vine st times)
     ;; Accumulation: what has been earned so far, linking to the full gallery.
     (insert (propertize (format "  🏅 已登 %d 层 · 已收集 %d/%d 件  "
                                 (plist-get st :cleared-floors)
@@ -377,7 +424,7 @@ Symbols show floor type (`·' / `🏺' / `🏆'); color highlights only active d
             "\n\n")
     (if entry
         (pcase-let ((`(,ym-str ,alloc ,item ,date ,idx) entry))
-          (org-ladder-art--render-buffer ym-str alloc item today-score date idx))
+          (org-ladder-art--render-buffer ym-str alloc item nil date idx))
       (insert (format "  no artifact files in %s\n\n" org-ladder-art-directory)))))
 
 ;;;###autoload

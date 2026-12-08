@@ -56,10 +56,8 @@
       (point-max))))
 
 (defun org-ladder-clock--scan-file (file tbl)
-  "Scan FILE for tasks and accumulate scores into hash-table TBL.
-Keys in TBL are day time keys; values are accumulated minute scores.
-Supports progressive clocking: logged CLOCK time is credited to the day
-it occurred, even if the task is not yet completed."
+  "Scan FILE and accumulate scores by local date and minute in TBL.
+CLOCK points stay on the start date, even for overnight entries."
   (org-ladder-call-with-file
    file
    (lambda ()
@@ -90,15 +88,19 @@ it occurred, even if the task is not yet completed."
           (save-excursion
             (goto-char heading-beg)
             ;; Support both [...] and <...> timestamp formats for robust parsing
-            (while (re-search-forward "^[ \t]*CLOCK:[ \t]*[[<]\\([^]>]+\\)[\]>].*=>[ \t]*\\([^ \n\r\t]+\\)" heading-end t)
-              (let* ((clock-time-str (match-string 1))
-                     (duration-str (match-string 2))
-                     (clock-time (ignore-errors (org-time-string-to-time clock-time-str)))
+            (while (re-search-forward "^[ \t]*CLOCK:[ \t]*[[<]\\([^]>]+\\)[\]>]\\([^\n]*\\)=>[ \t]*\\([^ \n\r\t]+\\)" heading-end t)
+              (let* ((start (match-string 1))
+                     (end (match-string 2))
+                     (duration-str (match-string 3))
+                     (start-key (org-ladder-time-parse-iso start))
+                     (end-key (org-ladder-time-parse-iso end))
                      (duration (ignore-errors (round (org-duration-to-minutes duration-str)))))
-                (when (and clock-time duration)
-                  (let ((clock-key (org-ladder-time-from-emacs clock-time)))
+                (when (and start-key duration)
+                  ;; Credit the full clock on completion, but never shift its score to another day.
+                  (let* ((day (seq-take start-key 3))
+                         (key (if (equal day (seq-take end-key 3)) end-key day)))
                     (setq total-clock (+ total-clock duration))
-                    (puthash clock-key (+ (gethash clock-key tbl 0) duration) tbl))))))
+                    (puthash key (+ (gethash key tbl 0) duration) tbl))))))
 
           (if habitp
               ;; ── Habit Logic: Score per completion (Fallback if not clocked) ──
@@ -113,11 +115,8 @@ it occurred, even if the task is not yet completed."
                 (save-excursion
                   (goto-char heading-beg)
                   (while (re-search-forward "^[ \t]*- \\(?:State \"DONE\".*\\|CLOSING NOTE\\) *[[<]\\([^]>]+\\)[\]>]" heading-end t)
-                    (let* ((time-str (match-string 1))
-                           (time-obj (ignore-errors (org-time-string-to-time time-str))))
-                      (when time-obj
-                        (let ((key (org-ladder-time-from-emacs time-obj)))
-                          (puthash key (+ (gethash key tbl 0) score) tbl)))))))
+                    (when-let* ((key (org-ladder-time-parse-iso (match-string 1))))
+                      (puthash key (+ (gethash key tbl 0) score) tbl)))))
 
             ;; ── Normal Task Logic: Completion Bonus ──────────
             ;; B. Extract CLOSED time
@@ -125,21 +124,19 @@ it occurred, even if the task is not yet completed."
               (goto-char heading-beg)
               (let ((limit (min heading-end (save-excursion (forward-line 10) (point)))))
                 (when (re-search-forward "^[ \t]*CLOSED:[ \t]*[[<]\\([^]>]+\\)[\]>]" limit t)
-                  (let ((time-str (match-string 1)))
-                    (setq closed-time (ignore-errors (org-time-string-to-time time-str)))))))
+                  (setq closed-time (org-ladder-time-parse-iso (match-string 1))))))
 
             ;; C. Award Completion Bonus if the task is CLOSED
             (when closed-time
-              (let* ((closed-key (org-ladder-time-from-emacs closed-time))
-                     (target (max (or effort-min 0) org-ladder-clock-default-duration))
+              (let* ((target (max (or effort-min 0) org-ladder-clock-default-duration))
                      (bonus (if (> target total-clock) (- target total-clock) 0)))
                 (when (> bonus 0)
-                  (puthash closed-key (+ (gethash closed-key tbl 0) bonus) tbl)))))))))))
+                  (puthash closed-time (+ (gethash closed-time tbl 0) bonus) tbl)))))))))))
 
 ;;; ── Source function ──────────────────────────────────────────────────────────
 
 (defun org-ladder-clock--collect ()
-  "Return ((day-key . score) ...) for all DONE tasks with a CLOSED timestamp."
+  "Return ((time-key . score) ...) for clock and completion score events."
   (let ((tbl (make-hash-table :test 'equal)))
     (dolist (file org-ladder-clock-files)
       (when (file-exists-p file)

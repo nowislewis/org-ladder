@@ -127,6 +127,7 @@
          (buffer (find-file-noselect file))
          (org-ladder-stock-files (list file))
          (org-ladder-sm-files (list file))
+         (org-ladder--daily-cache nil)
          (org-sm--queue nil)
          (org-sm--current-buffer nil)
          (org-sm--current-card-marker nil)
@@ -261,12 +262,63 @@
                             cards (lambda (d) (equal d "2026-10-19")))
                            '("🗿 古树  +1")))
             (org-ladder-sm--scan-file temp-file tbl)
-            (should (= (gethash '(2026 10 19) tbl 0) org-ladder-sm-score-per-review))))
+            (should (= (gethash '(2026 10 19 0 29) tbl 0)
+                       org-ladder-sm-score-per-review))))
       (setenv "TZ" tz)
       (when (buffer-live-p buf)
         (with-current-buffer buf (set-buffer-modified-p nil))
         (kill-buffer buf))
       (delete-file temp-file))))
+
+(ert-deftest org-ladder-vine-history-follows-calendar-range ()
+  "One score stream drives history length, floor order and minute labels."
+  (let* ((review-file (make-temp-file "ladder-vine-review-" nil ".org"))
+         (clock-file (make-temp-file "ladder-vine-clock-" nil ".org"))
+         (org-ladder-sm-files (list review-file))
+         (org-ladder-clock-files (list clock-file))
+         (org-ladder-stock-files nil)
+         (org-ladder--daily-cache nil)
+         (org-ladder-time (encode-time 0 0 15 19 5 2026)))
+    (unwind-protect
+        (save-window-excursion
+          (with-temp-file review-file
+            (insert "* Topic\n:PROPERTIES:\n:SRS_TYPE: topic\n:END:\n:LOGBOOK:\n"
+                    "- topic a=1.5 [2026-05-19 Tue 09:30]\n"
+                    "- topic explain [2026-05-19 Tue 09:45]\n"
+                    "- reschedule [2026-05-19 Tue 10:00]\n"
+                    "- topic a=1.5 [2026-05-18 Mon 08:30]\n:END:\n"))
+          (with-temp-file clock-file
+            (insert "* DONE Old\nCLOSED: [2026-05-16 Sat]\n:EFFORT: 0:24\n"
+                    "* TODO Earlier\n"
+                    "CLOCK: [2026-05-18 Mon 09:00]--[2026-05-18 Mon 10:04] => 1:04\n"
+                    "* TODO Today\n"
+                    "CLOCK: [2026-05-19 Tue 09:00]--[2026-05-19 Tue 09:20] => 0:20\n"
+                    "* DONE Finish\nCLOSED: [2026-05-19 Tue 11:00]\n:EFFORT: 0:24\n"))
+          (cl-letf (((symbol-function 'current-time) (lambda () org-ladder-time)))
+            (org-ladder-show-details)
+            (with-current-buffer "*Org Ladder*"
+              (should (eq (key-binding (kbd "t")) #'org-ladder-set-vine-days))
+              (should (string-match-p "7F[^\n]*🧗" (buffer-string)))
+              (should (string-match-p "6F   11:00\n" (buffer-string)))
+              (should (string-match-p "5F   1/36   09:30\n" (buffer-string)))
+              (should-not (string-match-p "4F   " (buffer-string)))
+              (org-ladder-set-vine-days 2)
+              (let ((text (buffer-string)))
+                (should (string-match-p "6F   05-19 11:00\n" text))
+                (should (string-match-p "4F   05-18 10:04\n" text))
+                (should (string-match-p "2F   05-18 10:04\n" text))
+                (should (< (string-match "6F   05-19" text)
+                           (string-match "2F   05-18" text)))
+                (should-not (string-match-p "1F   05-16" text)))
+              (org-ladder-set-vine-days 10000000000)
+              (should (string-match-p "1F   05-16\n" (buffer-string)))
+              (should-not (string-match-p "\\_<0F\\_>" (buffer-string)))
+              (org-ladder-set-vine-days 1)
+              (should (string-match-p "6F   11:00\n" (buffer-string)))
+              (should-error (org-ladder-set-vine-days 0) :type 'user-error))))
+      (when-let* ((buf (get-buffer "*Org Ladder*"))) (kill-buffer buf))
+      (delete-file review-file)
+      (delete-file clock-file))))
 
 (ert-deftest org-ladder-art-quantized-climb-math ()
   "24 pts = 1 floor (6 pips); every 5th floor = 1 fog tile; 180 floors = 1 relic."

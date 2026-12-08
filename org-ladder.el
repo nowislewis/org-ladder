@@ -29,7 +29,8 @@
   :prefix "org-ladder-")
 
 (defcustom org-ladder-score-sources nil
-  "List of zero-argument functions, each returning ((TIME-KEY . SCORE) ...)."
+  "Functions returning ((TIME-KEY . SCORE) ...) without arguments.
+TIME-KEY is (YEAR MONTH DAY), optionally followed by HOUR and MINUTE."
   :type '(repeat function)
   :group 'org-ladder)
 
@@ -40,6 +41,9 @@
 
 (defvar org-ladder--daily-cache nil
   "Hash-table of day-key -> score cached alongside `org-ladder--cache'.")
+
+(defvar org-ladder--event-cache nil
+  "Timestamped score rows from the same scan as `org-ladder--daily-cache'.")
 
 (defvar org-ladder--cache-time nil
   "Emacs time of last cache computation.")
@@ -67,12 +71,13 @@
     result))
 
 (defun org-ladder-time-parse-iso (string)
-  "Return a day key for the first YYYY-MM-DD found in STRING, or nil."
+  "Return (YEAR MONTH DAY [HOUR MINUTE]) from STRING, or nil."
   (when (string-match
-         "\\([0-9]\\{4\\}\\)-\\([0-9]\\{2\\}\\)-\\([0-9]\\{2\\}\\)" string)
-    (list (string-to-number (match-string 1 string))
-          (string-to-number (match-string 2 string))
-          (string-to-number (match-string 3 string)))))
+         (concat "\\([0-9]\\{4\\}\\)-\\([0-9]\\{2\\}\\)-\\([0-9]\\{2\\}\\)"
+                 "\\(?:[^0-9\n]+\\([0-9]\\{2\\}\\):\\([0-9]\\{2\\}\\)\\)?")
+         string)
+    (mapcar #'string-to-number
+            (delq nil (mapcar (lambda (n) (match-string n string)) '(1 2 3 4 5))))))
 
 (defun org-ladder-time-from-emacs (time)
   "Convert Emacs TIME to a day key (YEAR MONTH DAY)."
@@ -115,18 +120,19 @@ Errors in individual sources are logged and skipped."
 
 (defun org-ladder-calculate-scores (&optional force)
   "Return alist ((year month) . score) for every month with data.
-Also populates `org-ladder--daily-cache' in the same single pass.
+Also cache the original timestamped rows and daily totals from the same scan.
 Cached for 5 minutes; pass FORCE to bypass."
   (when (or force
-            (null org-ladder--cache)
             (null org-ladder--daily-cache)
             (null org-ladder--cache-time)
             (> (float-time (time-since org-ladder--cache-time)) 300))
     (let ((raw   (org-ladder--collect-raw))
           (daily (make-hash-table :test 'equal)))
       (dolist (e raw)
-        (puthash (car e) (+ (gethash (car e) daily 0) (cdr e)) daily))
-      (setq org-ladder--daily-cache daily
+        (let ((day (seq-take (car e) 3)))
+          (puthash day (+ (gethash day daily 0) (cdr e)) daily)))
+      (setq org-ladder--event-cache raw
+            org-ladder--daily-cache daily
             org-ladder--cache (org-ladder--sort-monthly
                                (org-ladder--normalize-entries raw))
             org-ladder--cache-time (current-time))))
@@ -136,6 +142,11 @@ Cached for 5 minutes; pass FORCE to bypass."
   "Return cached hash-table of day-key -> score across all sources."
   (org-ladder-calculate-scores)
   org-ladder--daily-cache)
+
+(defun org-ladder-score-events ()
+  "Return cached timestamped score rows; callers must not mutate them."
+  (org-ladder-calculate-scores)
+  org-ladder--event-cache)
 
 (defun org-ladder-current-score ()
   "Return the current month's total score (0 if none)."
@@ -173,6 +184,20 @@ Cached for 5 minutes; pass FORCE to bypass."
 (declare-function org-ladder-sm--format-prev "org-ladder-sm")
 (declare-function org-ladder-sm-clean-log-entry "org-ladder-sm")
 (defvar org-ladder-sm-last-log)
+(declare-function org-ladder-art-insert-current "org-ladder-art")
+
+(defvar-local org-ladder--vine-days 1
+  "Number of calendar days shown in this buffer's vine history.")
+
+(defun org-ladder-set-vine-days (days)
+  "Show vine history for DAYS calendar days, including today."
+  (interactive (list (read-number "藤蔓显示几天（含今天）: " org-ladder--vine-days)))
+  (unless (and (integerp days) (> days 0))
+    (user-error "请输入正整数天数"))
+  (with-current-buffer (get-buffer-create "*Org Ladder*")
+    (unless (derived-mode-p 'org-ladder-mode) (org-ladder-mode))
+    (setq-local org-ladder--vine-days days))
+  (org-ladder-show-details))
 
 (defvar org-ladder-mode-map
   (let ((map (make-sparse-keymap)))
@@ -180,6 +205,7 @@ Cached for 5 minutes; pass FORCE to bypass."
     (define-key map "s" #'org-sm-review-start-light)
     (define-key map "S" #'org-sm-review-start)
     (define-key map "l" #'org-sm-tree)
+    (keymap-set map "t" #'org-ladder-set-vine-days)
     map)
   "Keymap for `org-ladder-mode' Campfire Hub.")
 
@@ -187,10 +213,11 @@ Cached for 5 minutes; pass FORCE to bypass."
   "Campfire Hub mode for `*Org Ladder*'.
 \\[org-sm-review-start-light] starts a 6-card random expedition,
 \\[org-sm-review-start] reviews all due cards, \\[org-sm-tree] opens the
-card tree, and \\[forward-button] cycles through stage buttons."
+card tree, \\[org-ladder-set-vine-days] sets the vine history range, and
+\\[forward-button] cycles through stage buttons."
   (setq-local header-line-format
               (substitute-command-keys
-               " \\[org-sm-review-start-light] 随机远征  \\[org-sm-review-start] 全量出征  \\[org-sm-tree] 卡片树图  \\[forward-button] 跳按钮  \\[revert-buffer] 刷新  \\[quit-window] 退出")
+               " \\[org-sm-review-start-light] 随机远征  \\[org-sm-review-start] 全量出征  \\[org-sm-tree] 卡片树图  \\[org-ladder-set-vine-days] 藤蔓天数  \\[forward-button] 跳按钮  \\[revert-buffer] 刷新  \\[quit-window] 退出")
               revert-buffer-function
               (lambda (_ignore-auto _noconfirm)
                 (setq org-ladder--cache nil
@@ -203,10 +230,9 @@ card tree, and \\[forward-button] cycles through stage buttons."
   "Show the Org Ladder Campfire Hub dashboard.
 With prefix argument MONTHS, also expand top deepest Clozes."
   (interactive "P")
-  (let* ((top-n     (cond ((null months) 0)
-                          ((listp months) 10)
-                          (t (prefix-numeric-value months))))
-         (daily-tbl (org-ladder--collect-daily)))
+  (let ((top-n (cond ((null months) 0)
+                     ((listp months) 10)
+                     (t (prefix-numeric-value months)))))
     (with-current-buffer (get-buffer-create "*Org Ladder*")
       (let ((inhibit-read-only t))
         (erase-buffer)
@@ -236,8 +262,7 @@ With prefix argument MONTHS, also expand top deepest Clozes."
         ;; ── Vine climb first: next goals and earned relics at a glance ──
         (require 'org-ladder-art nil t)
         (if (fboundp 'org-ladder-art-insert-current)
-            (org-ladder-art-insert-current
-             (gethash (org-ladder-time-today) daily-tbl 0))
+            (org-ladder-art-insert-current org-ladder--vine-days)
           (insert "  artifact module not loaded.\n\n"))
 
         ;; ── Last session review log (pure symbols, grouped by count) ───

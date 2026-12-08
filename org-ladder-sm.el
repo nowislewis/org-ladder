@@ -58,12 +58,12 @@ live on each scan instead of captured as a stale snapshot."
 
 (defconst org-ladder-sm--review-re
   (concat "^[ \t]*- \\(topic\\|cloze\\|dismissed\\)\\b\\(.*\\)"
-          "\\[\\([0-9]\\{4\\}-[0-9]\\{2\\}-[0-9]\\{2\\}\\)")
+          "\\[\\([0-9]\\{4\\}-[0-9]\\{2\\}-[0-9]\\{2\\}[^]\n]*\\)")
   "Regexp matching an org-sm LOGBOOK review line.
-Group 1 = kind, Group 2 = middle text, Group 3 = YYYY-MM-DD.")
+Group 1 = kind, Group 2 = middle text, Group 3 = timestamp.")
 
 (defun org-ladder-sm--scan-file (file &optional tbl)
-  "Scan FILE: add LOGBOOK scores to TBL and return card count."
+  "Scan FILE: add timestamped LOGBOOK scores to TBL and return card count."
   (let ((cards 0))
     (org-ladder-call-with-file
      file
@@ -115,7 +115,7 @@ Group 1 = kind, Group 2 = middle text, Group 3 = YYYY-MM-DD.")
         score))))
 
 (defun org-ladder-sm--collect ()
-  "Return ((day-key . score) ...) from all org-sm review LOGBOOK entries."
+  "Return ((time-key . score) ...) from all org-sm review LOGBOOK entries."
   (let ((tbl (make-hash-table :test 'equal))
         (total-cards 0))
     (dolist (file (org-ladder-sm--files))
